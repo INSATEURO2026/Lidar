@@ -45,6 +45,10 @@ htmlcov/
 *.dat
 *.log
 
+# Generated images
+*.png
+generate_demo_image.py
+
 # OS
 .DS_Store
 Thumbs.db
