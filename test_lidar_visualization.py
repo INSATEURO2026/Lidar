@@ -13,6 +13,8 @@ License: See LICENSE file
 import argparse
 import sys
 import time
+import platform
+import os
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
@@ -24,8 +26,15 @@ import queue
 try:
     import serial
 except ImportError:
-    print("Error: pyserial not installed. Run: pip install pyserial")
-    sys.exit(1)
+    serial = None
+
+# Try to import official YDLIDAR python wrapper (preferred for real hardware)
+try:
+    import ydlidar
+    _HAS_YDLIDAR = True
+except Exception:
+    ydlidar = None
+    _HAS_YDLIDAR = False
 
 
 class YDLidarX2Simulator:
@@ -90,19 +99,69 @@ class YDLidarX2Simulator:
 
 
 class YDLidarX2:
-    """Driver for YDLidar X2 hardware."""
-    
-    def __init__(self, port='/dev/ttyUSB0', baudrate=115200, timeout=1.0):
+    """Driver for YDLidar X2 hardware.
+
+    Uses the official `ydlidar` python wrapper if available for reliable
+    scanning on all platforms. Falls back to a basic serial stub otherwise.
+    """
+
+    def __init__(self, port='COM9', baudrate=115200, timeout=1.0):
         self.port = port
         self.baudrate = baudrate
         self.timeout = timeout
-        self.serial_conn = None
         self.running = False
         self.scan_thread = None
         self.scan_queue = queue.Queue(maxsize=10)
-        
+
+        # SDK objects
+        self._use_sdk = _HAS_YDLIDAR
+        self._laser = None
+
+        # Serial fallback
+        self.serial_conn = None
+
     def connect(self):
         """Connect to the LiDAR device."""
+        if self._use_sdk and ydlidar is not None:
+            try:
+                # Initialize OS-specific hooks
+                ydlidar.os_init()
+
+                self._laser = ydlidar.CYdLidar()
+                # Configure device options
+                self._laser.setlidaropt(ydlidar.LidarPropSerialPort, self.port, len(self.port))
+                self._laser.setlidaropt(ydlidar.LidarPropSerialBaudrate, self.baudrate, 4)
+                # YDLIDAR X2 is a triangle measurement type and serial device
+                self._laser.setlidaropt(ydlidar.LidarPropLidarType, ydlidar.TYPE_TRIANGLE, 4)
+                self._laser.setlidaropt(ydlidar.LidarPropDeviceType, ydlidar.YDLIDAR_TYPE_SERIAL, 4)
+                # Reasonable defaults; the SDK will clamp to supported values
+                self._laser.setlidaropt(ydlidar.LidarPropScanFrequency, 7.0, 8)
+                self._laser.setlidaropt(ydlidar.LidarPropSampleRate, 3, 4)
+                self._laser.setlidaropt(ydlidar.LidarPropSingleChannel, True, 4)
+                self._laser.setlidaropt(ydlidar.LidarPropIntensities, False, 4)
+
+                if not self._laser.initialize():
+                    print("✗ Failed to initialize YDLidar via SDK — check port/permissions")
+                    return False
+                if not self._laser.turnOn():
+                    print("✗ Failed to start motor/scan via SDK")
+                    return False
+
+                print(f"✓ Connected to YDLidar X2 (SDK) on {self.port}")
+                # Start background reading thread
+                self.running = True
+                self.scan_thread = threading.Thread(target=self._read_scans_sdk, daemon=True)
+                self.scan_thread.start()
+                return True
+            except Exception as e:
+                print(f"✗ SDK connection error: {e}")
+                # If SDK fails, try serial fallback if available
+                self._use_sdk = False
+
+        # Fallback: basic serial open (no real parsing implemented)
+        if serial is None:
+            print("✗ pyserial not installed and SDK unavailable. Run: pip install -r requirements.txt")
+            return False
         try:
             self.serial_conn = serial.Serial(
                 port=self.port,
@@ -112,87 +171,148 @@ class YDLidarX2:
                 stopbits=serial.STOPBITS_ONE,
                 bytesize=serial.EIGHTBITS
             )
-            print(f"✓ Connected to YDLidar X2 on {self.port}")
+            print(f"✓ Connected to YDLidar X2 on {self.port} (RAW serial)")
             return True
-        except serial.SerialException as e:
-            print(f"✗ Failed to connect to {self.port}: {e}")
+        except Exception as e:
+            print(f"✗ Failed to open serial port {self.port}: {e}")
             return False
-    
+
     def disconnect(self):
         """Disconnect from the LiDAR device."""
-        if self.serial_conn and self.serial_conn.is_open:
+        try:
             self.stop_scan()
-            self.serial_conn.close()
-            print("✓ Disconnected from YDLidar X2")
-    
+        except Exception:
+            pass
+
+        if self._use_sdk and self._laser is not None:
+            try:
+                self._laser.turnOff()
+                self._laser.disconnect()
+            except Exception:
+                pass
+            print("✓ Disconnected from YDLidar X2 (SDK)")
+            self._laser = None
+
+        if self.serial_conn and getattr(self.serial_conn, "is_open", False):
+            try:
+                self.serial_conn.close()
+            except Exception:
+                pass
+            print("✓ Disconnected from YDLidar X2 (RAW serial)")
+
     def start_scan(self):
         """Start the LiDAR scanning."""
-        if not self.serial_conn or not self.serial_conn.is_open:
+        if self._use_sdk and self._laser is not None:
+            # Already turned on and thread started in connect(); nothing else to do
+            print("✓ Started scanning (SDK)")
+            return
+
+        if not self.serial_conn or not getattr(self.serial_conn, "is_open", False):
             print("✗ Not connected to LiDAR")
             return
-        
+
         self.running = True
-        # Send start scan command (0xA5 0x60)
-        self.serial_conn.write(bytes([0xA5, 0x60]))
-        
-        # Start reading thread
-        self.scan_thread = threading.Thread(target=self._read_scans, daemon=True)
+        # Send start scan command (protocol-specific; may vary by model)
+        try:
+            self.serial_conn.write(bytes([0xA5, 0x60]))
+        except Exception:
+            pass
+
+        # Start reading thread (will warn that parser is not implemented)
+        self.scan_thread = threading.Thread(target=self._read_scans_serial_stub, daemon=True)
         self.scan_thread.start()
-        print("✓ Started scanning")
-    
+        print("✓ Started scanning (RAW serial)")
+
     def stop_scan(self):
         """Stop the LiDAR scanning."""
         self.running = False
         if self.scan_thread:
-            self.scan_thread.join(timeout=2.0)
-        
-        # Send stop scan command (0xA5 0x65)
-        if self.serial_conn and self.serial_conn.is_open:
-            self.serial_conn.write(bytes([0xA5, 0x65]))
-        print("✓ Stopped scanning")
-    
-    def _read_scans(self):
-        """Background thread to read scan data."""
+            try:
+                self.scan_thread.join(timeout=2.0)
+            except Exception:
+                pass
+            self.scan_thread = None
+
+        if self._use_sdk and self._laser is not None:
+            try:
+                self._laser.turnOff()
+            except Exception:
+                pass
+            print("✓ Stopped scanning (SDK)")
+            return
+
+        if self.serial_conn and getattr(self.serial_conn, "is_open", False):
+            try:
+                # Send stop scan command
+                self.serial_conn.write(bytes([0xA5, 0x65]))
+            except Exception:
+                pass
+            print("✓ Stopped scanning (RAW serial)")
+
+    # --- SDK-based reading ---
+    def _read_scans_sdk(self):
+        """Background thread to read scan data using YDLIDAR SDK."""
+        while self.running and self._laser is not None:
+            try:
+                scan = ydlidar.LaserScan()
+                if self._laser.doProcessSimple(scan):
+                    # Convert to (angle_deg, distance_mm, quality)
+                    count = len(scan.ranges)
+                    if count == 0:
+                        continue
+                    angle = scan.angle_min
+                    data = []
+                    for i in range(count):
+                        r_m = scan.ranges[i]
+                        if r_m <= 0.0 or np.isinf(r_m) or np.isnan(r_m):
+                            angle += scan.angle_increment
+                            continue
+                        angle_deg = np.degrees(angle)
+                        # Normalize to 0-360
+                        angle_deg = (angle_deg + 360.0) % 360.0
+                        distance_mm = int(r_m * 1000.0)
+                        # Not all models provide intensity via simple API; set nominal quality
+                        quality = 15
+                        data.append((angle_deg, distance_mm, quality))
+                        angle += scan.angle_increment
+
+                    if data:
+                        try:
+                            self.scan_queue.put_nowait(data)
+                        except queue.Full:
+                            try:
+                                _ = self.scan_queue.get_nowait()
+                                self.scan_queue.put_nowait(data)
+                            except Exception:
+                                pass
+                else:
+                    # Avoid busy loop if no data
+                    time.sleep(0.005)
+            except Exception as e:
+                # Log once per second at most
+                print(f"Error reading scan (SDK): {e}")
+                time.sleep(0.1)
+
+    # --- Serial fallback (not fully implemented) ---
+    def _read_scans_serial_stub(self):
+        """Reads from serial port but informs that parsing is not implemented.
+
+        This preserves previous behavior but clarifies why no points appear.
+        """
+        warned = False
         while self.running:
             try:
-                scan_data = self._parse_scan_packet()
-                if scan_data:
-                    try:
-                        self.scan_queue.put_nowait(scan_data)
-                    except queue.Full:
-                        # Remove old data if queue is full
-                        try:
-                            self.scan_queue.get_nowait()
-                            self.scan_queue.put_nowait(scan_data)
-                        except:
-                            pass
+                if not warned:
+                    print("⚠ Using raw-serial mode without a parser — no points will be shown.\n"
+                          "  Install the SDK (pip install ydlidar) or run with --simulator.")
+                    warned = True
+                # Drain some bytes to avoid blocking
+                _ = self.serial_conn.read(256)
+                time.sleep(0.02)
             except Exception as e:
-                print(f"Error reading scan: {e}")
-                time.sleep(0.1)
-    
-    def _parse_scan_packet(self):
-        """Parse a scan packet from the LiDAR."""
-        # This is a simplified parser. Full implementation would handle
-        # the complete YDLidar X2 protocol
-        # For demonstration, return empty list
-        # In real implementation, this would parse binary data packets
-        scan_data = []
-        
-        # Read until we find packet start
-        while self.running:
-            byte = self.serial_conn.read(1)
-            if not byte:
-                continue
-            
-            if byte[0] == 0xAA:  # Packet header
-                # Read packet (simplified)
-                # Real implementation would parse full protocol
-                # For now, return empty to trigger simulator
-                time.sleep(0.1)
-                break
-        
-        return scan_data
-    
+                print(f"Error reading (RAW serial): {e}")
+                time.sleep(0.05)
+
     def get_scan(self):
         """Get the latest scan data."""
         try:
@@ -445,8 +565,8 @@ Examples:
         """
     )
     
-    parser.add_argument('--port', default='/dev/ttyUSB0',
-                       help='Serial port for LiDAR (default: /dev/ttyUSB0)')
+    parser.add_argument('--port', default=None,
+                       help='Serial port for LiDAR (default: auto-detect on your platform)')
     parser.add_argument('--baudrate', type=int, default=115200,
                        help='Baud rate (default: 115200)')
     parser.add_argument('--scan-rate', type=int, default=10,
@@ -458,13 +578,55 @@ Examples:
     
     args = parser.parse_args()
     
+    # Helper: try to auto-detect a likely LiDAR serial port when none provided
+    def _auto_detect_port():
+        try:
+            from serial.tools import list_ports
+        except Exception:
+            return None
+
+        ports = list(list_ports.comports())
+        if not ports:
+            return None
+
+        # Known CP210x USB-UART bridge often used by YDLidar X2 (VID: 0x10C4, PID: 0xEA60)
+        for c in ports:
+            try:
+                if c.vid and c.pid and (c.vid == 0x10C4 and c.pid == 0xEA60):
+                    return c.device
+            except Exception:
+                pass
+
+        # Try to find ports mentioning 'ydlidar' or 'yd' in description
+        for c in ports:
+            desc = (c.description or '').lower()
+            if 'ydlidar' in desc or 'yd' in desc or 'cp210' in desc or 'silicon' in desc:
+                return c.device
+
+        # Fallback: if only one port present, return it
+        if len(ports) == 1:
+            return ports[0].device
+
+        return None
+
     # Initialize LiDAR
     if args.simulator:
         print("🔧 Starting in SIMULATOR mode...")
         lidar = YDLidarX2Simulator()
     else:
-        print(f"🔧 Connecting to YDLidar X2 on {args.port}...")
-        lidar = YDLidarX2(port=args.port, baudrate=args.baudrate)
+        # Pick port: CLI value > auto-detect > sensible platform default
+        detected_port = args.port
+        if not detected_port:
+            detected_port = _auto_detect_port()
+
+        if not detected_port:
+            if os.name == 'nt' or platform.system().lower().startswith('win'):
+                detected_port = 'COM9'
+            else:
+                detected_port = '/dev/ttyUSB0'
+
+        print(f"🔧 Connecting to YDLidar X2 on {detected_port}...")
+        lidar = YDLidarX2(port=detected_port, baudrate=args.baudrate)
     
     # Try to connect
     if not lidar.connect():
